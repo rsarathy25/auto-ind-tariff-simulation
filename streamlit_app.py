@@ -1,5 +1,5 @@
 # streamlit_app.py — 2025–2029 Auto Tariff & Supply Chain Executive Decision Lab
-# Single-file Streamlit app suitable for Streamlit Community Cloud deployment.
+# Fixes: base-demand vs capacity separation, capacity constrained indicator, sales vs price chart.
 
 import math
 import random
@@ -24,7 +24,6 @@ PASS_THROUGH_SET = [0.40, 0.50, 0.60]
 
 
 def year_quarter_label(q_index: int) -> str:
-    # q_index=1 -> 2025-Q1 ... q_index=4 -> 2025-Q4 ... q_index=5 -> 2026-Q1 ...
     year = 2025 + (q_index - 1) // 4
     quarter = ((q_index - 1) % 4) + 1
     return f"{year}-Q{quarter}"
@@ -57,16 +56,15 @@ class TariffDeltasApplied:
 class PlantProject:
     """
     Plant/line investment with:
-      - S-curve (logistic) ramp to full capacity over ramp_quarters
-      - staged capex spend schedule over ramp_quarters
+      - S-curve ramp to full capacity over ramp_quarters
+      - staged capex spend over ramp_quarters
     """
     start_quarter: int
     total_capex: float
     full_add_per_q: int
-    ramp_quarters: int = 8          # 2 years = 8 quarters (requested)
-    k: float = 10.0                 # S-curve steepness
+    ramp_quarters: int = 8
+    k: float = 10.0
     spend_weights: tuple = (0.20, 0.15, 0.15, 0.10, 0.10, 0.10, 0.10, 0.10)
-    # Spend weights must sum to 1.0 and length == ramp_quarters. This is a plausible construction spend curve.
 
     def _logistic(self, u: float) -> float:
         return 1.0 / (1.0 + math.exp(-self.k * (u - 0.5)))
@@ -81,8 +79,6 @@ class PlantProject:
         s0 = self._logistic(0.0)
         s1 = self._logistic(1.0)
         su = self._logistic(u)
-
-        # Normalize so r(0)=0 and r(1)=1
         return (su - s0) / (s1 - s0)
 
     def capacity_add(self, current_quarter: int) -> float:
@@ -93,10 +89,6 @@ class PlantProject:
         return 1 <= elapsed < self.ramp_quarters
 
     def capex_spent_to_date(self, current_quarter: int) -> float:
-        """
-        Cumulative capex spent through current_quarter, based on spend_weights.
-        Spend starts in the decision quarter (elapsed=1).
-        """
         elapsed = current_quarter - self.start_quarter + 1
         if elapsed <= 0:
             return 0.0
@@ -104,7 +96,6 @@ class PlantProject:
 
         weights = self.spend_weights
         if len(weights) != self.ramp_quarters or abs(sum(weights) - 1.0) > 1e-9:
-            # Fail-safe: uniform spend if misconfigured
             weights = tuple([1.0 / self.ramp_quarters] * self.ramp_quarters)
 
         spent_fraction = sum(weights[:elapsed])
@@ -116,17 +107,18 @@ class PlantProject:
 # ----------------------------
 class AutoSim2025to2029:
     """
-    5-year (20-quarter) simulation starting Q1 2025.
-    - Path-dependent tariffs: tau_next = tau_prev * (1 + delta)
-    - Plant ramp: S-curve to +125k/Q over 8 quarters
-    - Operational drag during ramp: +0.5% unit cost per ramping plant
-    - Staged capex: spend over ramp; capital charge on cumulative spent capex
+    5-year (20-quarter) simulation starting Q1 2025 with:
+      - path-dependent tariffs
+      - S-curve plant ramp over 8 quarters
+      - staged capex + capital charge on spent capex
+      - operational drag during ramp (+0.5% unit cost per ramping plant)
+      - demand responds to price via elasticity (visible via base-demand vs capacity separation)
     """
 
     def __init__(self, rng_seed: Optional[int] = None):
         self.rng = random.Random(rng_seed)
 
-        # Base economics from your case
+        # Base economics
         self.base_price = 44_000
         self.net_margin = 0.08
         self.base_cost = self.base_price * (1 - self.net_margin)  # 40,480
@@ -135,28 +127,33 @@ class AutoSim2025to2029:
         # Demand
         self.elasticity = -0.6
 
+        # IMPORTANT FIX:
+        # Base market demand for YOUR vehicles at base price is not equal to capacity.
+        # It is a fraction of base capacity (utilization). This makes elasticity visible.
+        self.base_demand_utilization = 0.90  # default 90% of base capacity at base price
+
         # Horizon
-        self.total_quarters = 20  # 5 years (requested)
+        self.total_quarters = 20
 
         # Capacity
         self.base_capacity_per_q = 375_000
         self.plant_total_capex = 2_000_000_000
         self.plant_full_add_per_q = 125_000
-        self.plant_ramp_quarters = 8  # 2 years (requested)
+        self.plant_ramp_quarters = 8
         self.plants: List[PlantProject] = []
 
-        # Capital charge
+        # Finance
         self.wacc = 0.12
 
         # Operational drag
-        self.drag_per_ramping_plant = 0.005  # +0.5% unit cost per ramping plant
+        self.drag_per_ramping_plant = 0.005
 
-        # Cost structure shares (accepted baseline)
+        # Cost structure shares
         self.share_domestic = 0.30
         self.share_canmex_va = 0.50
         self.share_imported_parts = 0.20
 
-        # Imported parts split (assumption; can become a decision lever later)
+        # Imports split
         self.share_eu_within_imports = 0.50
         self.share_china_within_imports = 0.50
 
@@ -184,7 +181,7 @@ class AutoSim2025to2029:
         self.total_profit = 0.0
         self.history: List[Dict] = []
 
-    # ---- Plant/Capex helpers ----
+    # ---- Helpers ----
     def ramping_plants_count(self, quarter: int) -> int:
         return sum(1 for p in self.plants if p.is_ramping(quarter))
 
@@ -197,6 +194,10 @@ class AutoSim2025to2029:
 
     def capex_committed_total(self) -> float:
         return sum(p.total_capex for p in self.plants)
+
+    def base_demand_this_quarter(self) -> float:
+        # Base demand at base price (before elasticity and share effects).
+        return self.base_capacity_per_q * self.base_demand_utilization
 
     # ---- Tariff evolution ----
     def update_tariffs_for_next_quarter(self) -> TariffDeltasApplied:
@@ -228,7 +229,7 @@ class AutoSim2025to2029:
         self.last_deltas = deltas
         return deltas
 
-    # ---- Quarter step ----
+    # ---- One quarter ----
     def step(
         self,
         quarter: int,
@@ -237,13 +238,6 @@ class AutoSim2025to2029:
         invest: bool,
         enable_macro_shock: bool,
     ) -> Dict:
-        """
-        pricing_strategy:
-          0 absorb all tariff cost (price fixed at base)
-          1 pass 50% of tariff-induced cost increase
-          2 pass 100%
-          3 pass 100% + 20% buffer
-        """
 
         # Structural decision: shift 10pp from Can/Mex VA to Domestic (persistent)
         if shift_to_us:
@@ -252,7 +246,7 @@ class AutoSim2025to2029:
             self.share_domestic += actual
             self.share_canmex_va -= actual
 
-        # Investment decision: create ramping project (8 quarters)
+        # Investment decision: add ramping plant
         if invest:
             self.plants.append(
                 PlantProject(
@@ -265,7 +259,7 @@ class AutoSim2025to2029:
                 )
             )
 
-        # Capacity (S-curve ramp)
+        # Capacity this quarter
         capacity_q = self.capacity_this_quarter(quarter)
 
         # Weighted imported parts tariff
@@ -288,7 +282,7 @@ class AutoSim2025to2029:
 
         tariff_induced_cost_increase = unit_cost - self.base_cost
 
-        # Pricing decision
+        # Price decision
         if pricing_strategy == 0:
             price = self.base_price
         elif pricing_strategy == 1:
@@ -300,36 +294,41 @@ class AutoSim2025to2029:
         else:
             raise ValueError("pricing_strategy must be 0,1,2,3")
 
-        # Competitor pricing: partial pass-through on finished imports tariff
+        # Competitor pricing: partial pass-through
         pass_through = self.rng.choice(PASS_THROUGH_SET)
         competitor_price = self.base_comp_price * (1.0 + pass_through * self.tariffs.tau_finished_imports)
 
-        # Market share effect based on relative pricing (bounded)
+        # Market share effect (bounded ±10%) based on relative price
         market_share_gain = clamp((competitor_price - price) / 10_000.0, -0.10, 0.10)
 
-        # Demand factor with elasticity
+        # Elasticity demand factor
         demand_factor = (price / self.base_price) ** self.elasticity
 
-        # Macro shock: from Q3 2025 onward (quarter >= 3)
+        # Macro shock from Q3 2025 onward
         macro_shock = 1.0
         if enable_macro_shock and quarter >= 3:
             if self.rng.random() < 0.25:
-                macro_shock = 0.97  # -3% demand shock
+                macro_shock = 0.97
 
-        # Sales with capacity constraint
-        unconstrained_sales = capacity_q * (1.0 + market_share_gain) * demand_factor * macro_shock
+        # ----------------------------
+        # IMPORTANT FIX: base demand vs capacity separation
+        # ----------------------------
+        base_demand_q = self.base_demand_this_quarter()
+        unconstrained_sales = base_demand_q * (1.0 + market_share_gain) * demand_factor * macro_shock
+
+        capacity_constrained = unconstrained_sales > capacity_q
         your_sales = int(max(0, min(unconstrained_sales, capacity_q)))
 
-        # Competitor sales proxy
+        # Competitor sales proxy (still simplified, but now consistent with base demand)
         comp_demand_factor = (competitor_price / self.base_comp_price) ** self.elasticity
-        comp_unconstrained_sales = capacity_q * (1.0 - market_share_gain) * comp_demand_factor * macro_shock
-        competitor_sales = int(max(0, comp_unconstrained_sales))
+        competitor_unconstrained = base_demand_q * (1.0 - market_share_gain) * comp_demand_factor * macro_shock
+        competitor_sales = int(max(0, competitor_unconstrained))
 
         # Profit accounting
         profit_per_car = price - unit_cost
         operating_profit = your_sales * profit_per_car
 
-        # Staged capex: charge on cumulative spent capex (not full committed)
+        # Staged capex: capital charge on cumulative spent capex
         spent_capex = self.capex_spent_total(quarter)
         capital_charge = spent_capex * (self.wacc / 4.0)
 
@@ -345,6 +344,11 @@ class AutoSim2025to2029:
             "tau_eu_parts": round(self.tariffs.tau_eu_parts, 4),
             "tau_china_parts": round(self.tariffs.tau_china_parts, 4),
             "tau_finished_imports": round(self.tariffs.tau_finished_imports, 4),
+
+            # Demand baseline
+            "Base Demand/Q": int(round(base_demand_q, 0)),
+            "Unconstrained Sales": int(round(max(0, unconstrained_sales), 0)),
+            "Capacity constrained?": bool(capacity_constrained),
 
             # Decisions
             "Pricing Strategy": pricing_strategy,
@@ -392,7 +396,8 @@ with st.sidebar:
     st.header("Run Controls")
     seed = st.number_input("Random seed (reproducible)", value=42, step=1)
     elasticity = st.number_input("Price elasticity (negative)", value=-0.6, step=0.1, format="%.1f")
-    enable_macro_shock = st.checkbox("Enable late-2025 macro demand shocks (recommended)", value=True)
+    base_util = st.slider("Base demand utilization (at $44k)", min_value=0.60, max_value=1.10, value=0.90, step=0.01)
+    enable_macro_shock = st.checkbox("Enable late-2025 macro demand shocks", value=True)
 
     st.divider()
     team_name = st.text_input("Team name (for submission files)", value="Team_1")
@@ -403,18 +408,20 @@ with st.sidebar:
         st.session_state.clear()
         st.rerun()
 
-# Initialize session state
+# Initialize state
 if "sim" not in st.session_state:
     st.session_state.sim = AutoSim2025to2029(rng_seed=int(seed))
     st.session_state.sim.elasticity = float(elasticity)
+    st.session_state.sim.base_demand_utilization = float(base_util)
     st.session_state.q = 1
 
 sim: AutoSim2025to2029 = st.session_state.sim
-sim.elasticity = float(elasticity)  # allow adjusting elasticity mid-run
+sim.elasticity = float(elasticity)
+sim.base_demand_utilization = float(base_util)
 
 q = st.session_state.q
 
-# Display current quarter
+# Current quarter header
 st.subheader(f"Current Quarter: {q} ({year_quarter_label(q)})")
 
 # Show current tariffs
@@ -425,11 +432,8 @@ tariff_cols[2].metric("China parts tariff", f"{sim.tariffs.tau_china_parts*100:.
 tariff_cols[3].metric("Finished import tariff", f"{sim.tariffs.tau_finished_imports*100:.2f}%")
 
 cap_now = sim.capacity_this_quarter(q)
-ramping_now = sim.ramping_plants_count(q)
-st.caption(
-    f"Available capacity this quarter: {cap_now:,.0f} vehicles. "
-    f"Ramping plants: {ramping_now} (operational drag applies during ramp)."
-)
+base_dem = sim.base_demand_this_quarter()
+st.caption(f"Base demand (at $44k) this quarter: {base_dem:,.0f} vehicles. Capacity this quarter: {cap_now:,.0f} vehicles.")
 
 # Decision panel
 st.markdown("## Executive Decisions (this quarter)")
@@ -446,7 +450,7 @@ strategy = st.radio(
 
 c1, c2 = st.columns(2)
 shift_to_us = c1.checkbox("Shift 10pp value-added from Canada/Mexico to US (persistent)", value=False)
-invest = c2.checkbox("Invest $2B (ramps over 8 quarters to +125k/Q; staged capex; drag during ramp)", value=False)
+invest = c2.checkbox("Invest $2B (S-curve ramp 8 quarters to +125k/Q; staged capex; drag during ramp)", value=False)
 
 run_disabled = q > sim.total_quarters
 if st.button("Run this quarter", disabled=run_disabled):
@@ -458,10 +462,13 @@ if st.button("Run this quarter", disabled=run_disabled):
         enable_macro_shock=enable_macro_shock,
     )
 
-    st.success("Quarter processed.")
+    # Quick KPI line including capacity constraint flag
+    cap_flag = "YES" if result["Capacity constrained?"] else "NO"
+    st.success(f"Quarter processed. Capacity constrained? {cap_flag}")
+
     st.dataframe(pd.DataFrame([result]), use_container_width=True)
 
-    # Update tariffs for next quarter
+    # Tariff update for next quarter
     if q < sim.total_quarters:
         deltas = sim.update_tariffs_for_next_quarter()
         st.info("Tariffs updated for next quarter via: tau_next = tau_prev × (1 + Δ).")
@@ -472,18 +479,53 @@ if st.button("Run this quarter", disabled=run_disabled):
 
     st.session_state.q += 1
 
-# History and downloads
+# History + downloads + chart
 if sim.history:
     st.markdown("## Run History")
     df = pd.DataFrame(sim.history)
     st.dataframe(df, use_container_width=True)
 
+    # Summary KPIs
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Cumulative Profit ($M)", f"{sim.total_profit/1e6:,.1f}")
     k2.metric("Capex Committed ($B)", f"{sim.capex_committed_total()/1e9:,.2f}")
-    k3.metric("Capex Spent-to-date ($B)", f"{sim.capex_spent_total(min(q, sim.total_quarters))/1e9:,.2f}")
-    k4.metric("Domestic Share", f"{sim.share_domestic*100:.1f}%")
+    k3.metric("Base demand utilization", f"{sim.base_demand_utilization:.2f}")
+    k4.metric("Domestic share", f"{sim.share_domestic*100:.1f}%")
 
+    # Capacity constrained count
+    constrained_count = int(df["Capacity constrained?"].sum())
+    st.caption(f"Capacity constrained quarters so far: {constrained_count} out of {len(df)}")
+
+    # Chart: Sales vs Price (scatter + quarter path)
+    st.markdown("### Sales vs. Price (Your vehicles)")
+    chart_df = df[["Quarter", "Year-Quarter", "Your Price", "Your Sales", "Capacity/Q", "Capacity constrained?"]].copy()
+
+    # Vega-Lite spec (no extra libraries required)
+    vega_spec = {
+        "width": "container",
+        "height": 320,
+        "data": {"values": chart_df.to_dict(orient="records")},
+        "layer": [
+            {
+                "mark": {"type": "line", "point": True},
+                "encoding": {
+                    "x": {"field": "Your Price", "type": "quantitative", "title": "Your Price ($)"},
+                    "y": {"field": "Your Sales", "type": "quantitative", "title": "Your Sales (units)"},
+                    "order": {"field": "Quarter", "type": "quantitative"},
+                    "tooltip": [
+                        {"field": "Year-Quarter", "type": "nominal"},
+                        {"field": "Your Price", "type": "quantitative"},
+                        {"field": "Your Sales", "type": "quantitative"},
+                        {"field": "Capacity/Q", "type": "quantitative"},
+                        {"field": "Capacity constrained?", "type": "nominal"},
+                    ],
+                },
+            }
+        ],
+    }
+    st.vega_lite_chart(vega_spec, use_container_width=True)
+
+    # Download CSV
     st.markdown("### Download CSV of quarterly decisions/results")
     csv_bytes = df.to_csv(index=False).encode("utf-8")
     st.download_button(
@@ -493,17 +535,11 @@ if sim.history:
         mime="text/csv",
     )
 
-    # Board memo submission area
+    # Submission package: memo + CSV + metadata
     st.markdown("## Team Submission Package (Board Memo + CSV)")
-    st.caption(
-        "Teams can either (a) paste memo text below OR (b) upload a memo file. "
-        "Then download a ZIP containing the memo plus the CSV of decisions/results."
-    )
-
-    memo_text = st.text_area("Board memo (paste text here)", height=220, placeholder="Executive summary, strategy rationale, risks, recommendation...")
+    memo_text = st.text_area("Board memo (paste text here)", height=220, placeholder="Executive summary, strategy rationale, evidence, risks, recommendation...")
     memo_file = st.file_uploader("OR upload a board memo file (PDF/DOCX/TXT)", type=["pdf", "docx", "txt"])
-
-    submission_note = st.text_input("Optional note to instructor (e.g., names, section)", value="")
+    submission_note = st.text_input("Optional note to instructor", value="")
 
     if st.button("Create submission ZIP"):
         zip_buffer = io.BytesIO()
@@ -521,18 +557,18 @@ if sim.history:
                     memo_file.getvalue()
                 )
             else:
-                # If no file uploaded, store memo text (even if blank)
                 zf.writestr(
                     f"{team_name}_{run_id}_board_memo.txt".replace(" ", "_"),
                     memo_text if memo_text.strip() else "(No memo text provided.)"
                 )
 
-            # Add run metadata
+            # Add metadata
             meta = {
                 "team_name": team_name,
                 "run_id": run_id,
                 "seed": int(seed),
                 "elasticity": float(elasticity),
+                "base_demand_utilization": float(base_util),
                 "macro_shock_enabled": bool(enable_macro_shock),
                 "note": submission_note,
             }
@@ -548,6 +584,6 @@ if sim.history:
             file_name=f"{team_name}_{run_id}_submission.zip".replace(" ", "_"),
             mime="application/zip",
         )
-
 else:
-    st.info("Run at least one quarter to generate history, CSV, and a submission package.")
+    st.info("Run at least one quarter to generate history, CSV, and the sales-vs-price chart.")
+
